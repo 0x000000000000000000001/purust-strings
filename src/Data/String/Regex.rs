@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// Immutable compiled regex: calls never share JavaScript's mutable lastIndex.
@@ -6,44 +7,90 @@ use std::rc::Rc;
 /// surrogates in a `u` pattern return Left; isolated surrogates in `u` input or
 /// replacements raise an explicit error. They are never replaced with U+FFFD.
 /// Pattern syntax and character-class behavior otherwise follow fancy-regex.
-#[derive(Clone)]
 pub struct Regex {
     compiled: fancy_regex::Regex,
+    fast: Option<regex_automata::meta::Regex>,
+    fast_caps: perceus_ptr::CellLock<Option<regex_automata::util::captures::Captures>>,
     source: String,
     flags: String,
+    is_global: bool,
+    is_sticky: bool,
+    is_unicode: bool,
+    has_named_groups: bool,
+    captures_len: usize,
+}
+
+impl Clone for Regex {
+    fn clone(&self) -> Self {
+        Self {
+            compiled: self.compiled.clone(),
+            fast: self.fast.clone(),
+            fast_caps: perceus_ptr::CellLock::new(None),
+            source: self.source.clone(),
+            flags: self.flags.clone(),
+            is_global: self.is_global,
+            is_sticky: self.is_sticky,
+            is_unicode: self.is_unicode,
+            has_named_groups: self.has_named_groups,
+            captures_len: self.captures_len,
+        }
+    }
 }
 
 impl Regex {
+    #[inline]
     fn has(&self, flag: char) -> bool {
         self.flags.contains(flag)
     }
 
-    fn to_engine(&self, text: &str) -> String {
-        if self.has('u') {
-            regex_unicode_text(text).expect(
+    #[inline]
+    fn to_engine<'s>(&self, text: &'s str) -> Cow<'s, str> {
+        if self.is_unicode && !text.is_ascii() {
+            Cow::Owned(regex_unicode_text(text).expect(
                 "Data.String.Regex: Unicode mode does not support isolated UTF-16 surrogates",
-            )
+            ))
         } else {
-            text.to_string()
+            Cow::Borrowed(text)
         }
     }
 
+    #[inline]
     fn from_engine(&self, text: &str) -> String {
-        if self.has('u') {
+        if self.is_unicode && !text.is_ascii() {
             purust_core::purust_string_from_utf8(text)
         } else {
-            text.to_string()
+            text.to_owned()
         }
     }
 
+    #[inline]
+    fn from_engine_owned(&self, text: String) -> String {
+        if self.is_unicode && !text.is_ascii() {
+            purust_core::purust_string_from_utf8(&text)
+        } else {
+            text
+        }
+    }
+
+    #[inline]
     fn captures<'s>(&self, text: &'s str, start: usize) -> Option<fancy_regex::Captures<'s>> {
         self.compiled
             .captures_from_pos(text, start)
             .unwrap_or_else(|error| panic!("Data.String.Regex: {error}"))
     }
+
+    #[inline]
+    fn find<'s>(&self, text: &'s str, start: usize) -> Option<fancy_regex::Match<'s>> {
+        self.compiled
+            .find_from_pos(text, start)
+            .unwrap_or_else(|error| panic!("Data.String.Regex: {error}"))
+    }
 }
 
 fn regex_unicode_text(text: &str) -> Result<String, String> {
+    if text.is_ascii() {
+        return Ok(text.to_owned());
+    }
     char::decode_utf16(purust_core::purust_string_to_utf16(text))
         .map(|character| {
             character
@@ -58,10 +105,10 @@ fn regex_pattern(source: &str, unicode: bool) -> Result<String, String> {
     let source = if unicode {
         regex_unicode_text(source)?
     } else {
-        source.to_string()
+        source.to_owned()
     };
     let chars: Vec<char> = source.chars().collect();
-    let mut result = String::new();
+    let mut result = String::with_capacity(source.len());
     let mut index = 0;
     while index < chars.len() {
         if chars[index] != '\\' || index + 1 == chars.len() {
@@ -106,6 +153,7 @@ fn regex_pattern(source: &str, unicode: bool) -> Result<String, String> {
     Ok(result)
 }
 
+#[inline]
 fn regex_next_position(text: &str, position: usize) -> usize {
     position + text[position..].chars().next().map_or(1, char::len_utf8)
 }
@@ -124,7 +172,7 @@ fn regex_each_match<'s>(
         let matched = captures
             .get(0)
             .expect("Regex captures include the full match");
-        if regex.has('y') && matched.start() != position {
+        if regex.is_sticky && matched.start() != position {
             break;
         }
         let next = if matched.start() == matched.end() {
@@ -140,11 +188,38 @@ fn regex_each_match<'s>(
     }
 }
 
+fn regex_each_find<'s>(
+    regex: &Regex,
+    text: &'s str,
+    global: bool,
+    mut visit: impl FnMut(fancy_regex::Match<'s>),
+) {
+    let mut position = 0;
+    while position <= text.len() {
+        let Some(matched) = regex.find(text, position) else {
+            break;
+        };
+        if regex.is_sticky && matched.start() != position {
+            break;
+        }
+        let next = if matched.start() == matched.end() {
+            regex_next_position(text, matched.end())
+        } else {
+            matched.end()
+        };
+        visit(matched);
+        if !global {
+            break;
+        }
+        position = next;
+    }
+}
+
 fn regex_display_source(source: &str) -> String {
     if source.is_empty() {
         return "(?:)".to_string();
     }
-    let mut result = String::new();
+    let mut result = String::with_capacity(source.len());
     let mut escaped = false;
     for character in source.chars() {
         match character {
@@ -177,7 +252,10 @@ pub fn Data_String_Regex_regexImpl(
             canonical_flags.push(flag);
         }
     }
-    let engine_source = match regex_pattern(&source, flags.contains('u')) {
+    let is_global = canonical_flags.contains('g');
+    let is_sticky = canonical_flags.contains('y');
+    let is_unicode = canonical_flags.contains('u');
+    let engine_source = match regex_pattern(&source, is_unicode) {
         Ok(pattern) => pattern,
         Err(error) => return left(purust_core::purust_string_from_utf8(&error)),
     };
@@ -188,11 +266,27 @@ pub fn Data_String_Regex_regexImpl(
         format!("(?{modifiers}){engine_source}")
     };
     match fancy_regex::Regex::new(&pattern) {
-        Ok(compiled) => right(Rc::new(Regex {
-            compiled,
-            source: regex_display_source(&source),
-            flags: canonical_flags,
-        })),
+        Ok(compiled) => {
+            let has_named_groups = compiled.capture_names().any(|name| name.is_some());
+            let captures_len = compiled.captures_len();
+            let fast = fancy_regex::Expr::parse_tree(&pattern).ok().and_then(|tree| {
+                let mut cooked = String::new();
+                tree.expr.to_str(&mut cooked, 0);
+                regex_automata::meta::Regex::new(&cooked).ok()
+            });
+            right(Rc::new(Regex {
+                compiled,
+                fast,
+                fast_caps: perceus_ptr::CellLock::new(None),
+                source: regex_display_source(&source),
+                flags: canonical_flags,
+                is_global,
+                is_sticky,
+                is_unicode,
+                has_named_groups,
+                captures_len,
+            }))
+        }
         Err(error) => left(purust_core::purust_string_from_utf8(&error.to_string())),
     }
 }
@@ -210,25 +304,91 @@ pub fn Data_String_Regex_flagsImpl(regex: Rc<Regex>) -> crate::UnknownType {
         perceus_ptr::PerceusPtr::new(
             crate::Record_dotAll_global_ignoreCase_multiline_sticky_unicode {
                 dotAll: Some(crate::Value::Bool(regex.has('s'))),
-                global: Some(crate::Value::Bool(regex.has('g'))),
+                global: Some(crate::Value::Bool(regex.is_global)),
                 ignoreCase: Some(crate::Value::Bool(regex.has('i'))),
                 multiline: Some(crate::Value::Bool(regex.has('m'))),
-                sticky: Some(crate::Value::Bool(regex.has('y'))),
-                unicode: Some(crate::Value::Bool(regex.has('u'))),
+                sticky: Some(crate::Value::Bool(regex.is_sticky)),
+                unicode: Some(crate::Value::Bool(regex.is_unicode)),
             },
         ),
     )
 }
 
-pub fn Data_String_Regex_test(regex: Rc<Regex>, text: String) -> bool {
-    let text = regex.to_engine(&text);
+pub fn Data_String_Regex_test_ref(regex: &Regex, text: &str) -> bool {
+    let text = regex.to_engine(text);
+    if let Some(ref fast) = regex.fast {
+        return fast
+            .find(text.as_ref())
+            .is_some_and(|matched| !regex.is_sticky || matched.start() == 0);
+    }
     regex
-        .captures(&text, 0)
-        .is_some_and(|captures| !regex.has('y') || captures.get(0).unwrap().start() == 0)
+        .find(&text, 0)
+        .is_some_and(|matched| !regex.is_sticky || matched.start() == 0)
 }
 
+#[inline]
+pub fn Data_String_Regex_match_first_len(regex: &Regex, text: &str) -> Option<i64> {
+    let text = regex.to_engine(text);
+    let (start, end) = if let Some(ref fast) = regex.fast {
+        let matched = fast.find(text.as_ref())?;
+        (matched.start(), matched.end())
+    } else {
+        let matched = regex.find(&text, 0)?;
+        (matched.start(), matched.end())
+    };
+    if regex.is_sticky && start != 0 {
+        return None;
+    }
+    let s = &text[start..end];
+    let units = if s.is_ascii() {
+        s.len()
+    } else if regex.is_unicode {
+        s.encode_utf16().count()
+    } else {
+        s.chars().count()
+    };
+    Some(units as i64)
+}
+
+pub fn Data_String_Regex_test(regex: Rc<Regex>, text: String) -> bool {
+    Data_String_Regex_test_ref(&regex, &text)
+}
+
+#[inline(always)]
 fn regex_maybe_value(value: Rc<Purs_Data_Maybe::Maybe>) -> crate::UnknownType {
-    crate::Value::Class(Rc::new(value))
+    crate::Value::ClassShared(value)
+}
+
+pub fn Data_String_Regex__match_ref(
+    just: purust_core::Func1<crate::UnknownType, Rc<Purs_Data_Maybe::Maybe>>,
+    nothing: Rc<Purs_Data_Maybe::Maybe>,
+    regex: &Regex,
+    text: &str,
+) -> Rc<Purs_Data_Maybe::Maybe> {
+    let text = regex.to_engine(text);
+    let mut matches = Vec::new();
+    if regex.is_global || regex.captures_len == 1 {
+        regex_each_find(regex, &text, regex.is_global, |matched| {
+            let value = just(crate::Value::String(regex.from_engine(matched.as_str())));
+            matches.push(regex_maybe_value(value));
+        });
+    } else {
+        regex_each_match(regex, &text, false, |captures| {
+            matches.reserve(captures.len());
+            for index in 0..captures.len() {
+                let value = captures.get(index).map_or_else(
+                    || nothing.clone(),
+                    |matched| just(crate::Value::String(regex.from_engine(matched.as_str()))),
+                );
+                matches.push(regex_maybe_value(value));
+            }
+        });
+    }
+    if matches.is_empty() {
+        nothing
+    } else {
+        just(crate::mk_array(matches))
+    }
 }
 
 pub fn Data_String_Regex__match(
@@ -237,23 +397,7 @@ pub fn Data_String_Regex__match(
     regex: Rc<Regex>,
     text: String,
 ) -> Rc<Purs_Data_Maybe::Maybe> {
-    let text = regex.to_engine(&text);
-    let mut matches = Vec::new();
-    regex_each_match(&regex, &text, regex.has('g'), |captures| {
-        let count = if regex.has('g') { 1 } else { captures.len() };
-        for index in 0..count {
-            let value = captures.get(index).map_or_else(
-                || nothing.clone(),
-                |matched| just(crate::Value::String(regex.from_engine(matched.as_str()))),
-            );
-            matches.push(regex_maybe_value(value));
-        }
-    });
-    if matches.is_empty() {
-        nothing
-    } else {
-        just(crate::mk_array(matches))
-    }
+    Data_String_Regex__match_ref(just, nothing, &regex, &text)
 }
 
 // JavaScript replacement tokens differ from fancy-regex's `$name` syntax.
@@ -262,23 +406,23 @@ fn regex_expand_replacement(
     text: &str,
     captures: &fancy_regex::Captures<'_>,
     named_groups: bool,
-) -> String {
+    out: &mut String,
+) {
     let matched = captures.get(0).unwrap();
     let bytes = replacement.as_bytes();
-    let mut result = String::new();
     let mut position = 0;
     while position < bytes.len() {
         if bytes[position] != b'$' || position + 1 == bytes.len() {
             let character = replacement[position..].chars().next().unwrap();
-            result.push(character);
+            out.push(character);
             position += character.len_utf8();
             continue;
         }
         match bytes[position + 1] {
-            b'$' => result.push('$'),
-            b'&' => result.push_str(matched.as_str()),
-            b'`' => result.push_str(&text[..matched.start()]),
-            b'\'' => result.push_str(&text[matched.end()..]),
+            b'$' => out.push('$'),
+            b'&' => out.push_str(matched.as_str()),
+            b'`' => out.push_str(&text[..matched.start()]),
+            b'\'' => out.push_str(&text[matched.end()..]),
             b'0'..=b'9' => {
                 let mut group = (bytes[position + 1] - b'0') as usize;
                 let mut digits = 1;
@@ -290,12 +434,12 @@ fn regex_expand_replacement(
                     }
                 }
                 if group == 0 || group >= captures.len() {
-                    result.push('$');
+                    out.push('$');
                     position += 1;
                     continue;
                 }
                 if let Some(group) = captures.get(group) {
-                    result.push_str(group.as_str());
+                    out.push_str(group.as_str());
                 }
                 position += 1 + digits;
                 continue;
@@ -304,45 +448,89 @@ fn regex_expand_replacement(
                 if let Some(end) = replacement[position + 2..].find('>') {
                     let end = position + 2 + end;
                     if let Some(group) = captures.name(&replacement[position + 2..end]) {
-                        result.push_str(group.as_str());
+                        out.push_str(group.as_str());
                     }
                     position = end + 1;
                     continue;
                 }
-                result.push('$');
+                out.push('$');
                 position += 1;
                 continue;
             }
             _ => {
-                result.push('$');
+                out.push('$');
                 position += 1;
                 continue;
             }
         }
         position += 2;
     }
-    result
+}
+
+pub fn Data_String_Regex_replace_ref(regex: &Regex, replacement: &str, text: &str) -> String {
+    let text = regex.to_engine(text);
+    let replacement = regex.to_engine(replacement);
+    let mut result = String::with_capacity(text.len());
+    let mut last_end = 0;
+    if !replacement.as_bytes().contains(&b'$') {
+        regex_each_find(regex, &text, regex.is_global, |matched| {
+            result.push_str(&text[last_end..matched.start()]);
+            result.push_str(&replacement);
+            last_end = matched.end();
+        });
+    } else {
+        let named_groups = regex.has_named_groups;
+        regex_each_match(regex, &text, regex.is_global, |captures| {
+            let matched = captures.get(0).unwrap();
+            result.push_str(&text[last_end..matched.start()]);
+            regex_expand_replacement(&replacement, &text, &captures, named_groups, &mut result);
+            last_end = matched.end();
+        });
+    }
+    result.push_str(&text[last_end..]);
+    regex.from_engine_owned(result)
 }
 
 pub fn Data_String_Regex_replace(regex: Rc<Regex>, replacement: String, text: String) -> String {
-    let text = regex.to_engine(&text);
-    let replacement = regex.to_engine(&replacement);
-    let mut result = String::new();
+    Data_String_Regex_replace_ref(&regex, &replacement, &text)
+}
+
+pub fn Data_String_Regex__replaceBy_ref(
+    just: purust_core::Func1<crate::UnknownType, Rc<Purs_Data_Maybe::Maybe>>,
+    nothing: Rc<Purs_Data_Maybe::Maybe>,
+    regex: &Regex,
+    replacement: purust_core::Func2<String, crate::UnknownType, String>,
+    text: &str,
+) -> String {
+    let text = regex.to_engine(text);
+    let mut result = String::with_capacity(text.len());
     let mut last_end = 0;
-    let named_groups = regex.compiled.capture_names().any(|name| name.is_some());
-    regex_each_match(&regex, &text, regex.has('g'), |captures| {
-        let matched = captures.get(0).unwrap();
-        result.push_str(&text[last_end..matched.start()]);
-        result.push_str(&regex_expand_replacement(
-            &replacement,
-            &text,
-            &captures,
-            named_groups,
-        ));
-        last_end = matched.end();
-    });
+    if regex.captures_len == 1 {
+        let empty_groups = crate::mk_array(Vec::new());
+        regex_each_find(regex, &text, regex.is_global, |matched| {
+            result.push_str(&text[last_end..matched.start()]);
+            let rep = replacement(regex.from_engine(matched.as_str()), empty_groups.clone());
+            result.push_str(&regex.to_engine(&rep));
+            last_end = matched.end();
+        });
+    } else {
+        regex_each_match(regex, &text, regex.is_global, |captures| {
+            let matched = captures.get(0).unwrap();
+            result.push_str(&text[last_end..matched.start()]);
+            let mut groups = Vec::with_capacity(captures.len() - 1);
+            for index in 1..captures.len() {
+                groups.push(regex_maybe_value(captures.get(index).map_or_else(
+                    || nothing.clone(),
+                    |group| just(crate::Value::String(regex.from_engine(group.as_str()))),
+                )));
+            }
+            let rep = replacement(regex.from_engine(matched.as_str()), crate::mk_array(groups));
+            result.push_str(&regex.to_engine(&rep));
+            last_end = matched.end();
+        });
+    }
     result.push_str(&text[last_end..]);
-    regex.from_engine(&result)
+    regex.from_engine_owned(result)
 }
 
 pub fn Data_String_Regex__replaceBy(
@@ -352,28 +540,118 @@ pub fn Data_String_Regex__replaceBy(
     replacement: purust_core::Func2<String, crate::UnknownType, String>,
     text: String,
 ) -> String {
-    let text = regex.to_engine(&text);
-    let mut result = String::new();
-    let mut last_end = 0;
-    regex_each_match(&regex, &text, regex.has('g'), |captures| {
-        let matched = captures.get(0).unwrap();
-        result.push_str(&text[last_end..matched.start()]);
-        let groups = (1..captures.len())
-            .map(|index| {
-                regex_maybe_value(captures.get(index).map_or_else(
-                    || nothing.clone(),
-                    |group| just(crate::Value::String(regex.from_engine(group.as_str()))),
-                ))
-            })
-            .collect();
-        result.push_str(&regex.to_engine(&replacement(
-            regex.from_engine(matched.as_str()),
-            crate::mk_array(groups),
-        )));
-        last_end = matched.end();
-    });
+    Data_String_Regex__replaceBy_ref(just, nothing, &regex, replacement, &text)
+}
+
+pub fn Data_String_Regex_replaceBy_slices_ref<F>(
+    regex: &Regex,
+    text: &str,
+    mut write_rep: F,
+) -> String
+where
+    F: FnMut(&str, &[Option<&str>], &mut String),
+{
+    let text = regex.to_engine(text);
+    let mut result = String::with_capacity(text.len() + (text.len() >> 2));
+    let mut last_end = 0usize;
+    let n_groups = regex.captures_len.saturating_sub(1);
+    let direct_out = !regex.is_unicode;
+    let mut scratch = String::new();
+    if let Some(ref fast) = regex.fast {
+        let mut caps = regex
+            .fast_caps
+            .lock()
+            .take()
+            .unwrap_or_else(|| fast.create_captures());
+        let mut group_stack: [Option<&str>; 16] = [None; 16];
+        let mut group_heap: Vec<Option<&str>> = if n_groups > 16 { vec![None; n_groups] } else { Vec::new() };
+        let mut position = 0usize;
+        while position <= text.len() {
+            let input = regex_automata::Input::new(text.as_ref()).span(position..text.len());
+            fast.captures(input, &mut caps);
+            let Some(matched) = caps.get_match() else {
+                break;
+            };
+            if regex.is_sticky && matched.start() != position {
+                break;
+            }
+            let next = if matched.start() == matched.end() {
+                regex_next_position(&text, matched.end())
+            } else {
+                matched.end()
+            };
+            result.push_str(&text[last_end..matched.start()]);
+            let m_slice = &text[matched.start()..matched.end()];
+            if direct_out || text.is_ascii() {
+                let groups_slice: &mut [Option<&str>] = if n_groups <= 16 {
+                    &mut group_stack[..n_groups]
+                } else {
+                    &mut group_heap[..n_groups]
+                };
+                for (i, slot) in groups_slice.iter_mut().enumerate() {
+                    *slot = caps.get_group(i + 1).map(|sp| &text[sp.start..sp.end]);
+                }
+                if direct_out {
+                    write_rep(m_slice, groups_slice, &mut result);
+                } else {
+                    scratch.clear();
+                    write_rep(m_slice, groups_slice, &mut scratch);
+                    result.push_str(&regex.to_engine(&scratch));
+                }
+            } else {
+                let m_owned = regex.from_engine(m_slice);
+                let g_owned: Vec<Option<String>> = (1..=n_groups)
+                    .map(|idx| caps.get_group(idx).map(|sp| regex.from_engine(&text[sp.start..sp.end])))
+                    .collect();
+                let g_refs: Vec<Option<&str>> = g_owned.iter().map(|o| o.as_deref()).collect();
+                scratch.clear();
+                write_rep(&m_owned, &g_refs, &mut scratch);
+                result.push_str(&regex.to_engine(&scratch));
+            }
+            last_end = matched.end();
+            if !regex.is_global {
+                break;
+            }
+            position = next;
+        }
+        *regex.fast_caps.lock() = Some(caps);
+    } else {
+        let mut group_stack: [Option<&str>; 16] = [None; 16];
+        let mut group_heap: Vec<Option<&str>> = if n_groups > 16 { vec![None; n_groups] } else { Vec::new() };
+        regex_each_match(regex, &text, regex.is_global, |captures| {
+            let matched = captures.get(0).unwrap();
+            result.push_str(&text[last_end..matched.start()]);
+            if direct_out || text.is_ascii() {
+                let groups_slice: &mut [Option<&str>] = if n_groups <= 16 {
+                    &mut group_stack[..n_groups]
+                } else {
+                    &mut group_heap[..n_groups]
+                };
+                for (i, slot) in groups_slice.iter_mut().enumerate() {
+                    *slot = captures.get(i + 1).map(|g| g.as_str());
+                }
+                if direct_out {
+                    write_rep(matched.as_str(), groups_slice, &mut result);
+                } else {
+                    scratch.clear();
+                    write_rep(matched.as_str(), groups_slice, &mut scratch);
+                    result.push_str(&regex.to_engine(&scratch));
+                }
+            } else {
+                let m_owned = regex.from_engine(matched.as_str());
+                let g_owned: Vec<Option<String>> = (1..=n_groups)
+                    .map(|idx| captures.get(idx).map(|g| regex.from_engine(g.as_str())))
+                    .collect();
+                let g_refs: Vec<Option<&str>> = g_owned.iter().map(|o| o.as_deref()).collect();
+                scratch.clear();
+                write_rep(&m_owned, &g_refs, &mut scratch);
+                result.push_str(&regex.to_engine(&scratch));
+            }
+            last_end = matched.end();
+        });
+    }
     result.push_str(&text[last_end..]);
-    regex.from_engine(&result)
+    regex.from_engine_owned(result)
 }
 
 pub fn Data_String_Regex__search(
@@ -383,17 +661,21 @@ pub fn Data_String_Regex__search(
     text: String,
 ) -> Rc<Purs_Data_Maybe::Maybe> {
     let text = regex.to_engine(&text);
-    match regex.captures(&text, 0) {
-        Some(captures) => {
-            let start = captures.get(0).unwrap().start();
-            if regex.has('y') && start != 0 {
+    match regex.find(&text, 0) {
+        Some(matched) => {
+            let start = matched.start();
+            if regex.is_sticky && start != 0 {
                 return nothing;
             }
-            just(crate::Value::Int(if regex.has('u') {
-                text[..start].encode_utf16().count()
+            let prefix = &text[..start];
+            let units = if prefix.is_ascii() {
+                prefix.len()
+            } else if regex.is_unicode {
+                prefix.encode_utf16().count()
             } else {
-                text[..start].chars().count()
-            } as i64))
+                prefix.as_bytes().iter().filter(|&&b| (b & 0xc0) != 0x80).count()
+            };
+            just(crate::Value::Int(units as i64))
         }
         None => nothing,
     }
@@ -402,7 +684,7 @@ pub fn Data_String_Regex__search(
 pub fn Data_String_Regex_split(regex: Rc<Regex>, text: String) -> crate::UnknownType {
     let text = regex.to_engine(&text);
     if text.is_empty() {
-        return crate::mk_array(if regex.captures(&text, 0).is_some() {
+        return crate::mk_array(if regex.find(&text, 0).is_some() {
             Vec::new()
         } else {
             vec![crate::Value::String(String::new())]
@@ -412,28 +694,47 @@ pub fn Data_String_Regex_split(regex: Rc<Regex>, text: String) -> crate::Unknown
     let mut last_end = 0;
     let mut position = 0;
     // String.split scans all separators, independently of the regex's g/y flags.
-    while position < text.len() {
-        let Some(captures) = regex.captures(&text, position) else {
-            break;
-        };
-        let matched = captures.get(0).unwrap();
-        if matched.start() == matched.end()
-            && (matched.end() == last_end || matched.end() == text.len())
-        {
-            position = regex_next_position(&text, matched.end());
-            continue;
+    if regex.captures_len == 1 {
+        while position < text.len() {
+            let Some(matched) = regex.find(&text, position) else {
+                break;
+            };
+            if matched.start() == matched.end()
+                && (matched.end() == last_end || matched.end() == text.len())
+            {
+                position = regex_next_position(&text, matched.end());
+                continue;
+            }
+            parts.push(crate::Value::String(
+                regex.from_engine(&text[last_end..matched.start()]),
+            ));
+            last_end = matched.end();
+            position = last_end;
         }
-        parts.push(crate::Value::String(
-            regex.from_engine(&text[last_end..matched.start()]),
-        ));
-        for index in 1..captures.len() {
-            // JS inserts undefined for unmatched split captures, represented by Unit.
-            parts.push(captures.get(index).map_or(crate::Value::Unit, |group| {
-                crate::Value::String(regex.from_engine(group.as_str()))
-            }));
+    } else {
+        while position < text.len() {
+            let Some(captures) = regex.captures(&text, position) else {
+                break;
+            };
+            let matched = captures.get(0).unwrap();
+            if matched.start() == matched.end()
+                && (matched.end() == last_end || matched.end() == text.len())
+            {
+                position = regex_next_position(&text, matched.end());
+                continue;
+            }
+            parts.push(crate::Value::String(
+                regex.from_engine(&text[last_end..matched.start()]),
+            ));
+            for index in 1..captures.len() {
+                // JS inserts undefined for unmatched split captures, represented by Unit.
+                parts.push(captures.get(index).map_or(crate::Value::Unit, |group| {
+                    crate::Value::String(regex.from_engine(group.as_str()))
+                }));
+            }
+            last_end = matched.end();
+            position = last_end;
         }
-        last_end = matched.end();
-        position = last_end;
     }
     parts.push(crate::Value::String(regex.from_engine(&text[last_end..])));
     crate::mk_array(parts)
