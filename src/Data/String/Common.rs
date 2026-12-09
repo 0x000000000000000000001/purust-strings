@@ -117,7 +117,7 @@ pub fn Data_String_Common_joinWith(sep: String, arr: crate::UnknownType) -> Stri
         }
         let mut total = sep.len() * (items.len() - 1);
         for item in items.iter() {
-            if let crate::Value::String(s) = item.resolve() {
+            if let Some(s) = item.as_str() {
                 total += s.len();
             } else {
                 let strings: Vec<String> = items.iter().map(|it| it.unwrap_string()).collect();
@@ -129,7 +129,7 @@ pub fn Data_String_Common_joinWith(sep: String, arr: crate::UnknownType) -> Stri
             if i > 0 {
                 out.push_str(&sep);
             }
-            if let crate::Value::String(s) = item.resolve() {
+            if let Some(s) = item.as_str() {
                 out.push_str(s);
             }
         }

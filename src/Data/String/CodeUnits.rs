@@ -34,6 +34,18 @@ pub fn Data_String_CodeUnits__charAt_fast(index: i64, s: &str) -> Option<char> {
     s.chars().nth(idx)
 }
 
+#[inline(always)]
+pub fn Data_String_CodeUnits__charAt_fast_ascii(index: i64, s: &str, is_ascii: bool) -> Option<char> {
+    if index < 0 { return None; }
+    let idx = index as usize;
+    let bytes = s.as_bytes();
+    if idx >= bytes.len() { return None; }
+    if is_ascii {
+        return Some(bytes[idx] as char);
+    }
+    s.chars().nth(idx)
+}
+
 pub fn Data_String_CodeUnits__charAt(just: StringJust, nothing: Rc<Maybe>, index: i64, s: String) -> Rc<Maybe> {
     Data_String_CodeUnits__charAt_fast(index, &s).map_or(nothing, |c| just(Value::Char(c)))
 }
@@ -177,20 +189,98 @@ pub fn Data_String_CodeUnits_drop(count: i64, mut s: String) -> String {
     s
 }
 
+#[inline]
+pub fn Data_String_CodeUnits_slice_ref(begin: i64, end: i64, s: &str) -> String {
+    if s.is_ascii() {
+        let length = s.len() as i64;
+        let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
+        let stop = if end < 0 { (length + end).max(0) } else { end.min(length) } as usize;
+        if stop <= start {
+            return String::new();
+        }
+        return s[start..stop].to_owned();
+    }
+    let length = count_scalars(s) as i64;
+    let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
+    let stop = if end < 0 { (length + end).max(0) } else { end.min(length) } as usize;
+    if stop <= start {
+        return String::new();
+    }
+    let start_byte = string_byte_offset(s, start);
+    let stop_byte = start_byte + string_byte_offset(&s[start_byte..], stop - start);
+    s[start_byte..stop_byte].to_owned()
+}
+
+#[inline]
+pub fn Data_String_CodeUnits_slice_ref_ascii(begin: i64, end: i64, s: &str, is_ascii: bool) -> String {
+    if is_ascii {
+        let length = s.len() as i64;
+        let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
+        let stop = if end < 0 { (length + end).max(0) } else { end.min(length) } as usize;
+        if stop <= start {
+            return String::new();
+        }
+        return s[start..stop].to_owned();
+    }
+    Data_String_CodeUnits_slice_ref(begin, end, s)
+}
+
+#[inline]
+pub fn Data_String_CodeUnits_slice_eq_ascii(begin: i64, end: i64, s: &str, needle: &str, is_ascii: bool) -> bool {
+    if is_ascii {
+        let length = s.len() as i64;
+        let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
+        let stop = if end < 0 { (length + end).max(0) } else { end.min(length) } as usize;
+        if stop <= start {
+            return needle.is_empty();
+        }
+        return &s[start..stop] == needle;
+    }
+    Data_String_CodeUnits_slice_eq(begin, end, s, needle)
+}
+
+#[inline]
+pub fn Data_String_CodeUnits_slice_eq(begin: i64, end: i64, s: &str, needle: &str) -> bool {
+    if s.is_ascii() {
+        let length = s.len() as i64;
+        let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
+        let stop = if end < 0 { (length + end).max(0) } else { end.min(length) } as usize;
+        if stop <= start {
+            return needle.is_empty();
+        }
+        return &s[start..stop] == needle;
+    }
+    let length = count_scalars(s) as i64;
+    let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
+    let stop = if end < 0 { (length + end).max(0) } else { end.min(length) } as usize;
+    if stop <= start {
+        return needle.is_empty();
+    }
+    let start_byte = string_byte_offset(s, start);
+    let stop_byte = start_byte + string_byte_offset(&s[start_byte..], stop - start);
+    &s[start_byte..stop_byte] == needle
+}
+
 pub fn Data_String_CodeUnits_slice(begin: i64, end: i64, mut s: String) -> String {
+    if s.is_ascii() {
+        let length = s.len() as i64;
+        let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
+        let stop = if end < 0 { (length + end).max(0) } else { end.min(length) } as usize;
+        if stop <= start {
+            return String::new();
+        }
+        s.truncate(stop);
+        if start > 0 {
+            s.drain(..start);
+        }
+        return s;
+    }
     let length = count_scalars(&s) as i64;
     let normalize = |index: i64| if index < 0 { (length + index).max(0) } else { index.min(length) };
     let start = normalize(begin) as usize;
     let stop = normalize(end) as usize;
     if stop <= start {
         return String::new();
-    }
-    if s.is_ascii() {
-        s.truncate(stop);
-        if start > 0 {
-            s.drain(..start);
-        }
-        return s;
     }
     let start_byte = string_byte_offset(&s, start);
     let stop_byte = start_byte + string_byte_offset(&s[start_byte..], stop - start);
