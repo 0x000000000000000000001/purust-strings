@@ -18,22 +18,16 @@ Module documentation is [published on Pursuit](http://pursuit.purescript.org/pac
 
 ## Rust tests
 
-Run the original PureScript test suite through the sibling `purust` compiler:
+Run the PureScript and Rust FFI test suite with `purust` and Cargo:
 
 ```sh
-./bin/test -c
+./bin/test
 ```
 
-The `-c` option rebuilds `purust` and clears this package's Spago cache. Every
-run regenerates this package's TAST and Rust output, compiles the native binary,
-and checks its exit status, stderr and the output of all eight test modules.
-The executable has a 60-second timeout. Other packages' caches are preserved.
-Use `./bin/test` or `npm test` to reuse the existing compiler bundle.
-
-The runner uses Spago from `../purust/node_modules/.bin` and prefers the sibling
-TAST-enabled PureScript fork. Set `PURS` to select another build of that fork.
-Node.js, Cargo and the compiler's installed npm dependencies are required;
-the runner does not install dependencies.
+Pass `-c` (`./bin/test -c`) to clear this package's `.spago` and `.cache` first,
+or set `PURUST_BIN=/path/to/purust` to select another compiler binary. Every run
+compiles the native test binary and checks its exit status, empty stderr, and
+the output of all eight test modules (with a 60-second timeout).
 
 The unchanged suite contains 481 assertion calls across `Data.String`,
 `CodePoints`, `CodeUnits`, `Unsafe`, `Regex`, `CaseInsensitive`, `NonEmpty`

@@ -24,26 +24,27 @@ fn string_byte_offset(s: &str, index: usize) -> usize {
 
 #[inline]
 pub fn Data_String_CodeUnits__charAt_fast(index: i64, s: &str) -> Option<char> {
-    if index < 0 { return None; }
-    let idx = index as usize;
     let bytes = s.as_bytes();
-    if idx >= bytes.len() { return None; }
+    if (index as u64) >= (bytes.len() as u64) { return None; }
+    let idx = index as usize;
     if bytes[..=idx].is_ascii() {
-        return Some(bytes[idx] as char);
+        return Some(unsafe { *bytes.get_unchecked(idx) } as char);
     }
     s.chars().nth(idx)
 }
 
 #[inline(always)]
 pub fn Data_String_CodeUnits__charAt_fast_ascii(index: i64, s: &str, is_ascii: bool) -> Option<char> {
-    if index < 0 { return None; }
-    let idx = index as usize;
     let bytes = s.as_bytes();
-    if idx >= bytes.len() { return None; }
     if is_ascii {
-        return Some(bytes[idx] as char);
+        return if (index as u64) < (bytes.len() as u64) {
+            Some(unsafe { *bytes.get_unchecked(index as usize) } as char)
+        } else {
+            None
+        };
     }
-    s.chars().nth(idx)
+    if (index as u64) >= (bytes.len() as u64) { return None; }
+    s.chars().nth(index as usize)
 }
 
 pub fn Data_String_CodeUnits__charAt(just: StringJust, nothing: Rc<Maybe>, index: i64, s: String) -> Rc<Maybe> {
@@ -191,6 +192,23 @@ pub fn Data_String_CodeUnits_drop(count: i64, mut s: String) -> String {
 
 #[inline]
 pub fn Data_String_CodeUnits_slice_ref(begin: i64, end: i64, s: &str) -> String {
+    if begin >= 0 && end >= 0 {
+        if end <= begin {
+            return String::new();
+        }
+        let bytes = s.as_bytes();
+        let start = (begin as usize).min(bytes.len());
+        let stop = (end as usize).min(bytes.len());
+        if bytes[..stop].is_ascii() {
+            return s[start..stop].to_owned();
+        }
+        let start_byte = string_byte_offset(s, begin as usize);
+        if start_byte >= bytes.len() {
+            return String::new();
+        }
+        let stop_byte = start_byte + string_byte_offset(&s[start_byte..], (end - begin) as usize);
+        return s[start_byte..stop_byte].to_owned();
+    }
     if s.is_ascii() {
         let length = s.len() as i64;
         let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
@@ -241,6 +259,23 @@ pub fn Data_String_CodeUnits_slice_eq_ascii(begin: i64, end: i64, s: &str, needl
 
 #[inline]
 pub fn Data_String_CodeUnits_slice_eq(begin: i64, end: i64, s: &str, needle: &str) -> bool {
+    if begin >= 0 && end >= 0 {
+        if end <= begin {
+            return needle.is_empty();
+        }
+        let bytes = s.as_bytes();
+        let start = (begin as usize).min(bytes.len());
+        let stop = (end as usize).min(bytes.len());
+        if bytes[..stop].is_ascii() {
+            return &s[start..stop] == needle;
+        }
+        let start_byte = string_byte_offset(s, begin as usize);
+        if start_byte >= bytes.len() {
+            return needle.is_empty();
+        }
+        let stop_byte = start_byte + string_byte_offset(&s[start_byte..], (end - begin) as usize);
+        return &s[start_byte..stop_byte] == needle;
+    }
     if s.is_ascii() {
         let length = s.len() as i64;
         let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
@@ -262,6 +297,31 @@ pub fn Data_String_CodeUnits_slice_eq(begin: i64, end: i64, s: &str, needle: &st
 }
 
 pub fn Data_String_CodeUnits_slice(begin: i64, end: i64, mut s: String) -> String {
+    if begin >= 0 && end >= 0 {
+        if end <= begin {
+            return String::new();
+        }
+        let bytes = s.as_bytes();
+        let start = (begin as usize).min(bytes.len());
+        let stop = (end as usize).min(bytes.len());
+        if bytes[..stop].is_ascii() {
+            s.truncate(stop);
+            if start > 0 {
+                s.drain(..start);
+            }
+            return s;
+        }
+        let start_byte = string_byte_offset(&s, begin as usize);
+        if start_byte >= s.len() {
+            return String::new();
+        }
+        let stop_byte = start_byte + string_byte_offset(&s[start_byte..], (end - begin) as usize);
+        s.truncate(stop_byte);
+        if start_byte > 0 {
+            s.drain(..start_byte);
+        }
+        return s;
+    }
     if s.is_ascii() {
         let length = s.len() as i64;
         let start = if begin < 0 { (length + begin).max(0) } else { begin.min(length) } as usize;
@@ -293,8 +353,8 @@ pub fn Data_String_CodeUnits_slice(begin: i64, end: i64, mut s: String) -> Strin
 
 pub fn Data_String_CodeUnits_splitAt(index: i64, s: String) -> Value {
     let offset = string_byte_offset(&s, index.max(0) as usize);
-    Value::Record_after_before(perceus_ptr::PerceusPtr::new(crate::Record_after_before {
+    crate::Record_after_before::into_value(crate::Record_after_before {
         before: Some(Value::String(s[..offset].to_owned())),
         after: Some(Value::String(s[offset..].to_owned())),
-    }))
+    })
 }
